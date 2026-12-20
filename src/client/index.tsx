@@ -43,13 +43,22 @@ function OfficialDrawioTabTitle({ useTabInfo }: any): JSX.Element {
   return <><CanvasIcon size={15} /><span>{title}</span></>
 }
 
+function selectSessionCwd(sessions: any, id?: string): string | undefined {
+  if (!id || !sessions) return undefined
+  return (
+    sessions.projectionsBySession?.[id]?.values?.workingDirectory ??
+    sessions.byId?.[id]?.projectionValues?.workingDirectory ??
+    sessions.byId?.[id]?.cwd
+  )
+}
+
 function OfficialDrawioTabBody({ sessionId, useSessions, useTabInfo }: any): JSX.Element {
   const { tab } = useTabInfo()
   const rawAddress = tab?.navigation?.address
   const resource = useMemo(() => parseDrawioAddress(rawAddress, sessionId), [rawAddress, sessionId])
 
-  const activeCwd = useSessions((sessions: any) => sessions?.byId?.[sessionId]?.cwd) as string | undefined
-  const resourceCwd = useSessions((sessions: any) => resource?.sessionId ? sessions?.byId?.[resource.sessionId]?.cwd : undefined) as string | undefined
+  const activeCwd = useSessions((sessions: any) => selectSessionCwd(sessions, sessionId)) as string | undefined
+  const resourceCwd = useSessions((sessions: any) => selectSessionCwd(sessions, resource?.sessionId)) as string | undefined
   const cwd = activeCwd || resourceCwd
   const effectiveSessionId = sessionId || resource?.sessionId || ''
 
