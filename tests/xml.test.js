@@ -75,3 +75,19 @@ test('rejects malformed XML and duplicate ids', () => {
   assert.throws(() => editDrawio(EMPTY_DRAWIO, [{ type: 'add_node', id: '1' }]), /already exists/)
 })
 
+test('generates unique page ids for multiple add_page ops in one batch and supports per-op page targeting', () => {
+  const xml = editDrawio(EMPTY_DRAWIO, [
+    { type: 'add_page', name: 'Page-A' },
+    { type: 'add_page', name: 'Page-B' },
+    { type: 'add_node', page: 'Page-A', id: 'n-a', label: 'A' },
+    { type: 'add_node', page: 'Page-B', id: 'n-b', label: 'B' },
+  ])
+  const view = inspectDrawio(xml)
+  assert.equal(view.pages.length, 3)
+  const ids = new Set(view.pages.map(p => p.id))
+  assert.equal(ids.size, 3)
+  assert.equal(view.pages[1].nodes.map(n => n.id).join(','), 'n-a')
+  assert.equal(view.pages[2].nodes.map(n => n.id).join(','), 'n-b')
+  assert.throws(() => editDrawio(xml, [{ type: 'add_page', id: view.pages[1].id }]), /already exists/)
+})
+

@@ -63,7 +63,19 @@ export function editDrawio(source, operations, pageSelector) {
     if (!operation || typeof operation !== 'object') throw new Error('Every operation must be an object.')
     const { type } = operation
     if (type === 'add_page') {
-      const newPageId = operation.id || `page-${Date.now().toString(36)}`
+      const existingIds = new Set(pages.map(p => p.getAttribute('id') || ''))
+      let newPageId = operation.id ? String(operation.id) : ''
+      if (newPageId && existingIds.has(newPageId)) {
+        throw new Error(`Page id ${newPageId} already exists.`)
+      }
+      if (!newPageId) {
+        const base = `page-${Date.now().toString(36)}`
+        newPageId = base
+        let seq = 1
+        while (existingIds.has(newPageId)) {
+          newPageId = `${base}-${seq++}`
+        }
+      }
       const newPageName = operation.name || `Page-${pages.length + 1}`
       const newDiagram = document.createElement('diagram')
       newDiagram.setAttribute('id', newPageId)
@@ -92,6 +104,17 @@ export function editDrawio(source, operations, pageSelector) {
       const newName = required(operation.name, 'rename_page.name')
       targetPage.setAttribute('name', newName)
       continue
+    }
+
+    if (operation.page !== undefined) {
+      const targetPage = selectPage(pages, operation.page)
+      if (targetPage !== currentPage) {
+        replacePageModel(document, currentPage, model)
+        currentPage = targetPage
+        model = modelForPage(currentPage)
+        root = model.getElementsByTagName('root')[0]
+        if (!root) throw new Error('The selected page has no mxGraphModel/root element.')
+      }
     }
 
     applyOperation(document, root, operation)

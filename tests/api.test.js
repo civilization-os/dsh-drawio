@@ -1,5 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { apply } from '../src/index.js'
 
@@ -208,5 +212,51 @@ test('stat and read endpoints return file version and prevent concurrency confli
   assert.equal(resWriteConflict.statusCode, 409)
   assert.equal(resWriteConflict.body.conflict, true)
   assert.match(resWriteConflict.body.error.message, /modified by an external process/)
+})
+
+test('watch SSE endpoint validates bounds and pushes change events for target .drawio file', async () => {
+  const { handlers } = await createMockContext()
+  const apiHandler = handlers.get('/dsh-drawio/api')
+
+  // Rejects non-.drawio path
+  const badRes = mockResponse()
+  await apiHandler({ method: 'GET', url: '/dsh-drawio/api/watch?cwd=D:/workspace&path=note.txt', headers: {} }, badRes)
+  assert.equal(badRes.statusCode, 400)
+  assert.match(badRes.body.error.message, /path must end with \.drawio/)
+
+  // Real temp directory watch
+  const tempDir = await mkdtemp(join(tmpdir(), 'dsh-drawio-sse-'))
+  try {
+    const filePath = join(tempDir, 'live.drawio')
+    await writeFile(filePath, '<mxfile/>', 'utf8')
+
+    const res = new EventEmitter()
+    res.headers = {}
+    res.statusCode = 200
+    const chunks = []
+    res.writeHead = (code, hdrs) => {
+      res.statusCode = code
+      Object.assign(res.headers, hdrs)
+    }
+    res.flushHeaders = () => {}
+    res.write = chunk => { chunks.push(String(chunk)) }
+    res.end = chunk => { if (chunk) chunks.push(String(chunk)) }
+
+    const url = `/dsh-drawio/api/watch?cwd=${encodeURIComponent(tempDir)}&path=live.drawio`
+    await apiHandler({ method: 'GET', url, headers: {} }, res)
+    assert.equal(res.statusCode, 200)
+    assert.match(res.headers['content-type'], /text\/event-stream/)
+    assert.ok(chunks.join('').includes(': connected'))
+
+    await writeFile(filePath, '<mxfile host="updated"/>', 'utf8')
+    const deadline = Date.now() + 2000
+    while (Date.now() < deadline && !chunks.join('').includes('event: change')) {
+      await new Promise(r => setTimeout(r, 40))
+    }
+    assert.ok(chunks.join('').includes('event: change'), `Expected change event, got: ${chunks.join('')}`)
+    res.emit('close')
+  } finally {
+    await rm(tempDir, { recursive: true, force: true })
+  }
 })
 

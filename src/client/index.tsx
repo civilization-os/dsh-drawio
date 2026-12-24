@@ -125,6 +125,8 @@ function DrawioCanvas({ content, version, truncated, path, scope }: FileViewerPr
   const lastUserActivity = useRef(0)
   const isInteracting = useRef(false)
   const { dark, accent: accentColor } = useDshTheme()
+  const darkRef = useRef(dark)
+  darkRef.current = dark
   const initialDark = useRef(dark)
   const src = useMemo(() => `/dsh-drawio/runtime/index.html?embed=1&proto=json&spin=1&offline=1&local=1&ui=min&libraries=1&configure=1&noExitBtn=1&saveAndExit=0&dark=${initialDark.current ? '1' : '0'}`, [])
 
@@ -139,13 +141,14 @@ function DrawioCanvas({ content, version, truncated, path, scope }: FileViewerPr
       latestFile.current = result.content
       latestEditor.current = result.content
       latestVersion.current = result.version
-      post({ action: 'load', xml: result.content, autosave: 1, title: fileName(path), dark, noExitBtn: 1, saveAndExit: 0 })
+      post({ action: 'load', xml: result.content, autosave: 1, title: fileName(path), dark: darkRef.current, fit: 1, border: 56, maxFitScale: 1, noExitBtn: 1, saveAndExit: 0 })
       setSaveState('saved')
       setError(null)
     } catch (reason) {
+      setSaveState('error')
       setError(messageOf(reason))
     }
-  }, [scope, path, dark, post])
+  }, [scope.sessionId, scope.cwd, path, post])
 
   const persist = useCallback(async (xml: string) => {
     const generation = ++saveGeneration.current
@@ -194,37 +197,48 @@ function DrawioCanvas({ content, version, truncated, path, scope }: FileViewerPr
     latestVersion.current = version
   }, [content, version, path])
 
-  const markActivity = useCallback(() => {
-    lastUserActivity.current = Date.now()
+  const attachedDocsRef = useRef<WeakSet<Document>>(new WeakSet())
+  const attachFrameListeners = useCallback((): boolean => {
+    try {
+      const doc = frame.current?.contentDocument
+      if (!doc) return false
+      if (attachedDocsRef.current.has(doc)) return true
+      attachedDocsRef.current.add(doc)
+      // Hide Draw.io's offline-useless GitHub icon in the bottom page bar
+      if (!doc.getElementById('dsh-drawio-clean')) {
+        const styleEl = doc.createElement('style')
+        styleEl.id = 'dsh-drawio-clean'
+        styleEl.textContent = '.geTabContainer a[href*="github.com/jgraph/drawio"] { display: none !important; }'
+        doc.head?.appendChild(styleEl)
+      }
+      const onDown = () => {
+        isInteracting.current = true
+        lastUserActivity.current = Date.now()
+      }
+      const onUp = () => {
+        isInteracting.current = false
+        lastUserActivity.current = Date.now()
+      }
+      const onKey = () => {
+        lastUserActivity.current = Date.now()
+      }
+      // 仅在用户按住拖拽、松手或输入时感知，单纯鼠标移动(hover)不打断
+      doc.addEventListener('pointerdown', onDown, true)
+      doc.addEventListener('pointerup', onUp, true)
+      doc.addEventListener('keydown', onKey, true)
+      return true
+    } catch {
+      return false
+    }
   }, [])
 
   useEffect(() => {
-    const attached = new WeakSet<Document>()
-    const handleFrameAttach = () => {
-      try {
-        const doc = frame.current?.contentDocument
-        if (!doc || attached.has(doc)) return
-        attached.add(doc)
-        const onDown = () => {
-          isInteracting.current = true
-          lastUserActivity.current = Date.now()
-        }
-        const onUp = () => {
-          isInteracting.current = false
-          lastUserActivity.current = Date.now()
-        }
-        const onKey = () => {
-          lastUserActivity.current = Date.now()
-        }
-        // 仅在用户按住拖拽、松手或输入时感知，单纯鼠标移动(hover)不打断
-        doc.addEventListener('pointerdown', onDown, true)
-        doc.addEventListener('pointerup', onUp, true)
-        doc.addEventListener('keydown', onKey, true)
-      } catch {}
-    }
-    const timer = window.setInterval(handleFrameAttach, 800)
+    if (attachFrameListeners()) return
+    const timer = window.setInterval(() => {
+      if (attachFrameListeners()) window.clearInterval(timer)
+    }, 800)
     return () => window.clearInterval(timer)
-  }, [])
+  }, [attachFrameListeners, ready])
 
   const [menuOpen, setMenuOpen] = useState(false)
   const [exportFormat, setExportFormat] = useState<'png' | 'svg' | 'xmlpng'>('png')
@@ -232,11 +246,33 @@ function DrawioCanvas({ content, version, truncated, path, scope }: FileViewerPr
   const [isExporting, setIsExporting] = useState(false)
   const [toast, setToast] = useState<string | null>(null)
   const pendingExport = useRef<{ format: 'png' | 'svg' | 'xmlpng'; target: 'workspace' | 'download' | 'clipboard'; targetPath: string } | null>(null)
+  const exportTimerRef = useRef<number | undefined>(undefined)
+  const toastTimerRef = useRef<number | undefined>(undefined)
   const menuRef = useRef<HTMLDivElement>(null)
+
+  const clearExportPending = useCallback(() => {
+    if (exportTimerRef.current !== undefined) {
+      window.clearTimeout(exportTimerRef.current)
+      exportTimerRef.current = undefined
+    }
+    pendingExport.current = null
+    setIsExporting(false)
+  }, [])
 
   const showToast = useCallback((msg: string) => {
     setToast(msg)
-    window.setTimeout(() => setToast(current => current === msg ? null : current), 3200)
+    if (toastTimerRef.current !== undefined) window.clearTimeout(toastTimerRef.current)
+    toastTimerRef.current = window.setTimeout(() => {
+      toastTimerRef.current = undefined
+      setToast(current => current === msg ? null : current)
+    }, 3200)
+  }, [])
+
+  useEffect(() => {
+    return () => {
+      if (exportTimerRef.current !== undefined) window.clearTimeout(exportTimerRef.current)
+      if (toastTimerRef.current !== undefined) window.clearTimeout(toastTimerRef.current)
+    }
   }, [])
 
   const startExport = useCallback((target: 'workspace' | 'download' | 'clipboard') => {
@@ -259,6 +295,15 @@ function DrawioCanvas({ content, version, truncated, path, scope }: FileViewerPr
     }
     setIsExporting(true)
     setMenuOpen(false)
+    if (exportTimerRef.current !== undefined) window.clearTimeout(exportTimerRef.current)
+    exportTimerRef.current = window.setTimeout(() => {
+      exportTimerRef.current = undefined
+      if (pendingExport.current) {
+        pendingExport.current = null
+        setIsExporting(false)
+        showToast('导出超时，请重试')
+      }
+    }, 15_000)
     post({
       action: 'export',
       format: exportFormat,
@@ -311,13 +356,27 @@ function DrawioCanvas({ content, version, truncated, path, scope }: FileViewerPr
   }, [scope, showToast])
 
   useEffect(() => {
+    if (!menuOpen) return
     const handleOutsideClick = (e: MouseEvent) => {
-      if (menuOpen && menuRef.current && !menuRef.current.contains(e.target as Node)) {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
         setMenuOpen(false)
       }
     }
-    window.addEventListener('pointerdown', handleOutsideClick)
-    return () => window.removeEventListener('pointerdown', handleOutsideClick)
+    const handleWindowBlur = () => setMenuOpen(false)
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation()
+        setMenuOpen(false)
+      }
+    }
+    window.addEventListener('pointerdown', handleOutsideClick, true)
+    window.addEventListener('blur', handleWindowBlur)
+    window.addEventListener('keydown', handleKey, true)
+    return () => {
+      window.removeEventListener('pointerdown', handleOutsideClick, true)
+      window.removeEventListener('blur', handleWindowBlur)
+      window.removeEventListener('keydown', handleKey, true)
+    }
   }, [menuOpen])
 
   useEffect(() => {
@@ -325,52 +384,79 @@ function DrawioCanvas({ content, version, truncated, path, scope }: FileViewerPr
     setSaveState('loading')
     const receive = (event: MessageEvent) => {
       if (event.source !== frame.current?.contentWindow || event.origin !== window.location.origin) return
-      let message: { event?: string; xml?: string; format?: string; data?: string }
+      let message: { event?: string; xml?: string; format?: string; data?: string; error?: string }
       try { message = typeof event.data === 'string' ? JSON.parse(event.data) : event.data }
       catch { return }
       if (message.event === 'configure') {
         post({ action: 'configure', config: { compressXml: false, enableCssDarkMode: true, defaultLibraries: 'general;uml;er;bpmn;flowchart;basic;arrows2', enabledLibraries: null } })
       } else if (message.event === 'init') {
-        post({ action: 'load', xml: latestFile.current, autosave: 1, title: fileName(path), dark, noExitBtn: 1, saveAndExit: 0 })
+        post({ action: 'load', xml: latestFile.current, autosave: 1, title: fileName(path), dark: darkRef.current, fit: 1, border: 56, maxFitScale: 1, noExitBtn: 1, saveAndExit: 0 })
         setReady(true)
         setSaveState('saved')
       } else if ((message.event === 'autosave' || message.event === 'save') && typeof message.xml === 'string') {
         scheduleSave(message.xml, message.event === 'save')
       } else if (message.event === 'export' && typeof message.data === 'string') {
         const pending = pendingExport.current
-        pendingExport.current = null
-        setIsExporting(false)
+        clearExportPending()
         if (pending) {
           void handleExportResult(pending, message.data)
+        }
+      } else if ((message.event === 'error' || message.event === 'cancel') && pendingExport.current) {
+        clearExportPending()
+        if (message.event === 'error') {
+          showToast(`导出失败：${message.error || '未知错误'}`)
         }
       }
     }
     window.addEventListener('message', receive)
     return () => window.removeEventListener('message', receive)
-  }, [src, dark, path, post, scheduleSave, handleExportResult])
+  }, [src, path, post, scheduleSave, handleExportResult, clearExportPending, showToast])
 
   useEffect(() => {
     if (!ready || truncated) return
     let cancelled = false
-    const poll = async () => {
-      // 1. 用户按住鼠标拖拽中，绝不读取
-      if (isInteracting.current) return
-      // 2. 刚松手或打字后 1.5 秒内（操作缓冲），暂停轮询
-      if (Date.now() - lastUserActivity.current < 1500) return
+    let deferredTimer: number | undefined
+    let fallbackPollTimer: number | undefined
+    let degraded = false
+    let es: EventSource | null = null
+
+    const scheduleDeferredSync = () => {
+      if (cancelled || deferredTimer !== undefined) return
+      deferredTimer = window.setTimeout(() => {
+        deferredTimer = undefined
+        void syncFromDisk()
+      }, 1600)
+    }
+
+    const syncFromDisk = async () => {
+      if (cancelled) return
+      // 1. 用户按住鼠标拖拽中，延后同步绝不打断
+      if (isInteracting.current) {
+        scheduleDeferredSync()
+        return
+      }
+      // 2. 刚松手或打字后 1.2 秒内（操作缓冲），延后同步
+      if (Date.now() - lastUserActivity.current < 1200) {
+        scheduleDeferredSync()
+        return
+      }
       // 3. 本地正在防抖保存中，不从磁盘读取
-      if (saveTimer.current !== undefined) return
-      // 4. 浏览器标签页切后台时静默
+      if (saveTimer.current !== undefined) {
+        scheduleDeferredSync()
+        return
+      }
+      // 4. 浏览器标签页切后台时静默（切回时由 visibilitychange 触发）
       if (typeof document !== 'undefined' && document.hidden) return
 
       try {
-        // 轻量检查版本号
+        // 轻量检查版本号，跳过自身刚保存产生的事件
         const stat = await fsStat(scope, path)
-        if (cancelled || isInteracting.current || Date.now() - lastUserActivity.current < 1200) return
+        if (cancelled || isInteracting.current || Date.now() - lastUserActivity.current < 1000) return
         if (stat.version && latestVersion.current && stat.version === latestVersion.current) return
 
         const res = await fsRead(scope, path)
         // 5. 响应返回后二次防护：若这期间用户按下了鼠标或开始拖动，果断丢弃本次结果
-        if (cancelled || isInteracting.current || Date.now() - lastUserActivity.current < 1200) return
+        if (cancelled || isInteracting.current || Date.now() - lastUserActivity.current < 1000) return
         if (res.content === latestFile.current || res.content === latestEditor.current) {
           latestVersion.current = res.version
           return
@@ -379,17 +465,70 @@ function DrawioCanvas({ content, version, truncated, path, scope }: FileViewerPr
         latestFile.current = res.content
         latestEditor.current = res.content
         latestVersion.current = res.version
-        post({ action: 'load', xml: res.content, autosave: 1, title: fileName(path), dark, noExitBtn: 1, saveAndExit: 0 })
+        post({ action: 'load', xml: res.content, autosave: 1, title: fileName(path), dark: darkRef.current, noExitBtn: 1, saveAndExit: 0 })
         setSaveState('external')
         window.setTimeout(() => { if (!cancelled) setSaveState('saved') }, 1200)
       } catch (reason) {
         if (!cancelled) setError(messageOf(reason))
       }
     }
-    // 空闲时每 2.5 秒正常读取一次
-    const timer = window.setInterval(() => { void poll() }, 2500)
-    return () => { cancelled = true; window.clearInterval(timer) }
-  }, [ready, truncated, scope.sessionId, scope.cwd, path, dark, post])
+
+    const startFallbackPoll = () => {
+      if (fallbackPollTimer !== undefined || cancelled) return
+      fallbackPollTimer = window.setInterval(() => {
+        if (typeof document !== 'undefined' && document.hidden) return
+        void syncFromDisk()
+      }, 5000)
+    }
+
+    const stopFallbackPoll = () => {
+      if (fallbackPollTimer !== undefined) {
+        window.clearInterval(fallbackPollTimer)
+        fallbackPollTimer = undefined
+      }
+    }
+
+    if (scope.cwd && typeof EventSource !== 'undefined') {
+      try {
+        const params = new URLSearchParams({ cwd: scope.cwd, path })
+        if (scope.sessionId) params.set('sessionId', scope.sessionId)
+        es = new EventSource(`/dsh-drawio/api/watch?${params.toString()}`)
+        es.addEventListener('open', () => {
+          if (!degraded) stopFallbackPoll()
+        })
+        es.addEventListener('change', () => {
+          void syncFromDisk()
+        })
+        es.addEventListener('degraded', () => {
+          degraded = true
+          startFallbackPoll()
+        })
+        es.addEventListener('error', () => {
+          startFallbackPoll()
+        })
+      } catch {
+        startFallbackPoll()
+      }
+    } else {
+      startFallbackPoll()
+    }
+
+    const onFocusOrVisible = () => {
+      if (typeof document !== 'undefined' && document.hidden) return
+      void syncFromDisk()
+    }
+    window.addEventListener('focus', onFocusOrVisible)
+    document.addEventListener('visibilitychange', onFocusOrVisible)
+
+    return () => {
+      cancelled = true
+      if (deferredTimer !== undefined) window.clearTimeout(deferredTimer)
+      stopFallbackPoll()
+      try { es?.close() } catch {}
+      window.removeEventListener('focus', onFocusOrVisible)
+      document.removeEventListener('visibilitychange', onFocusOrVisible)
+    }
+  }, [ready, truncated, scope.sessionId, scope.cwd, path, post])
 
   useEffect(() => () => {
     if (saveTimer.current !== undefined) window.clearTimeout(saveTimer.current)
@@ -401,23 +540,59 @@ function DrawioCanvas({ content, version, truncated, path, scope }: FileViewerPr
   const targetExt = exportFormat === 'svg' ? '.svg' : exportFormat === 'xmlpng' ? '.drawio.png' : '.png'
   const previewName = `${fileName(path).replace(/\.drawio$/i, '')}${targetExt}`
 
+  const handleManualReload = useCallback(() => {
+    if (latestEditor.current !== latestFile.current) {
+      if (!window.confirm('当前画板有未保存修改，确定丢弃并重新载入磁盘版本？')) return
+    }
+    void reloadFromDisk()
+  }, [reloadFromDisk])
+
   return (
     <div style={styles.root}>
-      <iframe ref={frame} title={`${fileName(path)} Draw.io 画板`} src={src} style={styles.frame} />
+      <iframe
+        ref={frame}
+        title={`${fileName(path)} Draw.io 画板`}
+        src={src}
+        style={styles.frame}
+        onLoad={() => { attachFrameListeners() }}
+      />
 
-      {/* 右上角悬浮导出工具面板 */}
+      {/* 右上角极简毛玻璃悬浮工具胶囊（与 Draw.io 顶部工具栏对齐，合并状态展示） */}
       <div ref={menuRef} style={styles.toolbar}>
-        <button
-          type="button"
-          onClick={() => setMenuOpen(open => !open)}
-          disabled={!ready || isExporting}
-          style={{ ...styles.exportTrigger, ...(isExporting ? styles.triggerActive : {}) }}
-          title="导出当前画板为图片"
-        >
-          <CameraIcon size={14} />
-          <span>{isExporting ? '正在导出...' : '导出图片'}</span>
-          <span style={styles.arrowIcon}>▾</span>
-        </button>
+        <div style={styles.toolbarCapsule}>
+          <span
+            role="status"
+            aria-live="polite"
+            style={{ ...styles.statusInline, ...(saveState === 'error' || saveState === 'conflict' ? styles.statusError : {}) }}
+          >
+            <span style={{ ...styles.dot, background: saveState === 'conflict' ? 'var(--dsw-alias-state-warn-primary, #e6a23c)' : saveState === 'error' ? 'var(--dsw-alias-state-error-primary, #ef4444)' : accentColor }} />
+            <span>{statusText(saveState)}</span>
+          </span>
+          <span style={styles.capsuleSep} />
+          <button
+            type="button"
+            onClick={handleManualReload}
+            disabled={!ready}
+            style={styles.iconTrigger}
+            title="从磁盘重新载入画板"
+            aria-label="从磁盘重新载入画板"
+          >
+            <ReloadIcon size={13} />
+          </button>
+          <span style={styles.capsuleSep} />
+          <button
+            type="button"
+            onClick={() => setMenuOpen(open => !open)}
+            disabled={!ready || isExporting}
+            style={{ ...styles.exportTrigger, ...(isExporting ? styles.triggerActive : {}) }}
+            title="导出当前画板为图片"
+            aria-expanded={menuOpen}
+          >
+            <CameraIcon size={13} />
+            <span>{isExporting ? '正在导出...' : '导出'}</span>
+            <span style={styles.arrowIcon}>▾</span>
+          </button>
+        </div>
 
         {menuOpen ? (
           <div style={styles.exportMenu}>
@@ -455,7 +630,7 @@ function DrawioCanvas({ content, version, truncated, path, scope }: FileViewerPr
             ) : null}
 
             {exportFormat !== 'svg' ? (
-              <span style={styles.menuSub}>保存到工作区仅支持 SVG；PNG / XML-PNG 请用下载或剪贴板。</span>
+              <span style={{ ...styles.menuSub, whiteSpace: 'normal', lineHeight: 1.4 }}>PNG / XML-PNG 仅支持下载或剪贴板，保存工作区请选 SVG。</span>
             ) : null}
 
             <div style={styles.actionCol}>
@@ -503,9 +678,6 @@ function DrawioCanvas({ content, version, truncated, path, scope }: FileViewerPr
         </div>
       ) : null}
 
-      <div role="status" aria-live="polite" style={{ ...styles.status, ...(saveState === 'error' || saveState === 'conflict' ? styles.statusError : {}) }}>
-        <span style={{ ...styles.dot, background: saveState === 'conflict' ? 'var(--dsw-alias-warning, #e6a23c)' : accentColor }} />{statusText(saveState)}
-      </div>
       {error ? (
         <button
           type="button"
@@ -528,40 +700,64 @@ function useDshTheme(): { dark: boolean; accent: string } {
   useEffect(() => {
     const refresh = () => {
       const next = readDshTheme()
-      setTheme((current) => current.dark === next.dark && current.accent === next.accent ? current : next)
+      setTheme(current => current.dark === next.dark && current.accent === next.accent ? current : next)
     }
     const observer = new MutationObserver(refresh)
     observer.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'style', 'data-theme'] })
     observer.observe(document.body, { attributes: true, attributeFilter: ['class', 'style', 'data-theme'] })
     const media = window.matchMedia('(prefers-color-scheme: dark)')
     media.addEventListener('change', refresh)
-    window.addEventListener('storage', refresh)
-    const timer = window.setInterval(refresh, 1000)
     return () => {
       observer.disconnect()
       media.removeEventListener('change', refresh)
-      window.removeEventListener('storage', refresh)
-      window.clearInterval(timer)
     }
   }, [])
   return theme
 }
 
 function readDshTheme(): { dark: boolean; accent: string } {
+  const computed = getComputedStyle(document.body || document.documentElement)
+  const tokenAccent =
+    computed.getPropertyValue('--dsw-alias-state-business-primary').trim() ||
+    computed.getPropertyValue('--dsw-alias-brand-primary').trim()
   return {
-    dark: detectDark(),
-    accent: localStorage.getItem('dsh-dream-skin:accent') || accent,
+    dark: detectDark(computed),
+    accent: tokenAccent || accent,
   }
 }
 
-function detectDark(): boolean {
-  const preferred = localStorage.getItem('dsh-dream-skin:builtin-last')
-  if (preferred === 'dark') return true
-  if (preferred === 'light') return false
-  const value = getComputedStyle(document.documentElement).getPropertyValue('--dsw-alias-container-bg').trim()
-  const numbers = value.match(/[\d.]+/g)?.slice(0, 3).map(Number)
-  if (numbers?.length === 3) return (numbers[0] * .299 + numbers[1] * .587 + numbers[2] * .114) < 128
-  return document.documentElement.classList.contains('dark') || window.matchMedia('(prefers-color-scheme: dark)').matches
+function detectDark(computed?: CSSStyleDeclaration): boolean {
+  const html = document.documentElement
+  const body = document.body
+  // DSH 0.4 sets data-ds-dark-theme in dark mode and data-ds-theme-source="light"|"dark"
+  if (html.hasAttribute('data-ds-dark-theme') || body?.hasAttribute('data-ds-dark-theme')) return true
+  const source = html.dataset.dsThemeSource || body?.dataset.dsThemeSource
+  if (source === 'dark') return true
+  if (source === 'light') return false
+  const style = computed ?? getComputedStyle(body || html)
+  const colorScheme = (style.colorScheme || getComputedStyle(html).colorScheme || '').trim()
+  if (colorScheme === 'dark') return true
+  if (colorScheme === 'light') return false
+  const bg =
+    style.getPropertyValue('--dsw-alias-bg-base').trim() ||
+    style.getPropertyValue('--dsw-alias-bg-layer-1').trim() ||
+    style.getPropertyValue('--dsw-alias-container-bg').trim()
+  const hex3 = bg.match(/^#([0-9a-f]{3})$/i)
+  if (hex3) {
+    const [r, g, b] = hex3[1].split('').map(ch => parseInt(ch + ch, 16))
+    return (r * 0.299 + g * 0.587 + b * 0.114) < 128
+  }
+  const hex6 = bg.match(/^#([0-9a-f]{6})$/i)
+  if (hex6) {
+    const n = parseInt(hex6[1], 16)
+    const r = (n >> 16) & 255
+    const g = (n >> 8) & 255
+    const b = n & 255
+    return (r * 0.299 + g * 0.587 + b * 0.114) < 128
+  }
+  const numbers = bg.match(/[\d.]+/g)?.slice(0, 3).map(Number)
+  if (numbers?.length === 3) return (numbers[0] * 0.299 + numbers[1] * 0.587 + numbers[2] * 0.114) < 128
+  return window.matchMedia('(prefers-color-scheme: dark)').matches
 }
 
 async function fsStat(scope: SessionScope, path: string, signal?: AbortSignal): Promise<{ version: string; size: number }> {
@@ -607,6 +803,10 @@ function DownloadIcon({ size = 16, className }: { size?: number; className?: str
   return <svg className={className} aria-hidden viewBox="0 0 20 20" width={size} height={size} fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M10 3v10m0 0l-3.5-3.5M10 13l3.5-3.5"/><path d="M3 14v2a1.5 1.5 0 0 0 1.5 1.5h11a1.5 1.5 0 0 0 1.5-1.5v-2"/></svg>
 }
 
+function ReloadIcon({ size = 14, className }: { size?: number; className?: string }): JSX.Element {
+  return <svg className={className} aria-hidden viewBox="0 0 16 16" width={size} height={size} fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round"><path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9L13.5 5.7" /><polyline points="13.5 2.5 13.5 5.7 10.3 5.7" /></svg>
+}
+
 function CheckIcon({ size = 16, className }: { size?: number; className?: string }): JSX.Element {
   return <svg className={className} aria-hidden viewBox="0 0 20 20" width={size} height={size} fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M4 10.5l4 4 8-9"/></svg>
 }
@@ -620,33 +820,38 @@ const messageOf = (reason: unknown): string => reason instanceof Error ? reason.
 const statusText = (state: string): string => state === 'loading' ? '正在载入' : state === 'saving' ? '正在保存' : state === 'external' ? '已同步 AI 修改' : state === 'conflict' ? '检测到冲突' : state === 'error' ? '保存失败' : '已保存'
 const fg = 'var(--dsw-alias-label-primary, currentColor)'
 const muted = 'var(--dsw-alias-label-secondary, rgba(127,127,127,.9))'
-const layer = 'var(--dsw-alias-container-bg, Canvas)'
-const border = 'var(--dsw-alias-border-l3, rgba(127,127,127,.24))'
-const accent = 'var(--dsw-alias-brand-primary, #ed67ad)'
+const layer = 'var(--dsw-alias-bg-layer-1, var(--dsw-alias-container-bg, Canvas))'
+const surface = 'var(--dsw-alias-bg-layer-2, var(--dsw-alias-container-bg, Canvas))'
+const border = 'var(--dsw-alias-border-l4, var(--dsw-alias-border-l3, rgba(127,127,127,.24)))'
+const accent = 'var(--dsw-alias-state-business-primary, #4176e6)'
 const styles: Record<string, React.CSSProperties> = {
   root: { position: 'relative', width: '100%', height: '100%', minHeight: 0, overflow: 'hidden', color: fg, background: layer },
   frame: { display: 'block', width: '100%', height: '100%', border: 0, background: layer },
-  toolbar: { position: 'absolute', right: 12, top: 12, zIndex: 10, display: 'flex', flexDirection: 'column', alignItems: 'flex-end' },
-  exportTrigger: { display: 'flex', alignItems: 'center', gap: 6, padding: '5px 10px', border: `1px solid ${border}`, borderRadius: 6, color: fg, background: layer, boxShadow: 'var(--dsw-alias-shadow-sm, 0 2px 8px rgba(0,0,0,.12))', fontSize: 12, fontWeight: 500, cursor: 'pointer', backdropFilter: 'blur(8px)', transition: 'all 0.15s ease' },
-  triggerActive: { opacity: 0.75, cursor: 'wait' },
-  arrowIcon: { fontSize: 10, opacity: 0.6, marginLeft: 2 },
-  exportMenu: { marginTop: 6, width: 220, padding: 12, border: `1px solid ${border}`, borderRadius: 8, background: layer, boxShadow: 'var(--dsw-alias-shadow-md, 0 6px 20px rgba(0,0,0,.18))', backdropFilter: 'blur(12px)', display: 'flex', flexDirection: 'column', gap: 10 },
-  menuHeader: { display: 'flex', flexDirection: 'column', gap: 2, paddingBottom: 6, borderBottom: `1px solid ${border}` },
+  toolbar: { position: 'absolute', right: 12, top: 10, zIndex: 10, display: 'flex', flexDirection: 'column', alignItems: 'flex-end' },
+  toolbarCapsule: { display: 'inline-flex', alignItems: 'center', height: 32, boxSizing: 'border-box', padding: '0 3px', border: `1px solid ${border}`, borderRadius: 8, background: `color-mix(in srgb, ${layer} 92%, transparent)`, boxShadow: '0 4px 14px color-mix(in srgb, #000000 10%, transparent)', backdropFilter: 'blur(12px)', WebkitBackdropFilter: 'blur(12px)' },
+  statusInline: { display: 'inline-flex', alignItems: 'center', gap: 5, padding: '0 7px 0 6px', fontSize: 11, color: muted, whiteSpace: 'nowrap', userSelect: 'none' },
+  iconTrigger: { display: 'inline-flex', alignItems: 'center', justifyContent: 'center', width: 26, height: 24, border: 0, borderRadius: 6, color: muted, background: 'transparent', cursor: 'pointer', transition: 'background 0.12s ease, color 0.12s ease' },
+  capsuleSep: { width: 1, height: 14, background: border, margin: '0 2px', flexShrink: 0 },
+  exportTrigger: { display: 'inline-flex', alignItems: 'center', gap: 5, height: 24, padding: '0 8px', border: 0, borderRadius: 6, color: fg, background: 'transparent', fontSize: 12, fontWeight: 500, cursor: 'pointer', transition: 'background 0.12s ease, opacity 0.12s ease' },
+  triggerActive: { opacity: 0.7, cursor: 'wait' },
+  arrowIcon: { fontSize: 9, opacity: 0.55, marginLeft: 1 },
+  exportMenu: { marginTop: 6, width: 228, padding: 11, border: `1px solid ${border}`, borderRadius: 11, background: `color-mix(in srgb, ${layer} 94%, transparent)`, boxShadow: '0 12px 32px color-mix(in srgb, #000000 20%, transparent)', backdropFilter: 'blur(14px)', WebkitBackdropFilter: 'blur(14px)', display: 'flex', flexDirection: 'column', gap: 9 },
+  menuHeader: { display: 'flex', flexDirection: 'column', gap: 2, paddingBottom: 7, borderBottom: `1px solid ${border}` },
   menuTitle: { fontSize: 12, fontWeight: 600, color: fg },
-  menuSub: { fontSize: 10, color: muted, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+  menuSub: { fontSize: 10.5, color: muted, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
   formatRow: { display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 4 },
-  formatBtn: { padding: '4px 2px', border: `1px solid ${border}`, borderRadius: 4, background: 'transparent', color: muted, fontSize: 10.5, cursor: 'pointer', textAlign: 'center', transition: 'all 0.1s ease' },
-  formatBtnActive: { color: fg, fontWeight: 600, background: 'var(--dsw-alias-fill-quaternary, rgba(127,127,127,0.12))' },
-  checkRow: { display: 'flex', alignItems: 'center', gap: 6, fontSize: 11, color: muted, cursor: 'pointer', userSelect: 'none' },
+  formatBtn: { padding: '5px 2px', border: `1px solid ${border}`, borderRadius: 6, background: 'transparent', color: muted, fontSize: 10.5, cursor: 'pointer', textAlign: 'center', transition: 'all 0.12s ease' },
+  formatBtnActive: { color: fg, fontWeight: 600, background: `color-mix(in srgb, ${surface} 85%, transparent)` },
+  checkRow: { display: 'flex', alignItems: 'center', gap: 6, fontSize: 11.5, color: muted, cursor: 'pointer', userSelect: 'none' },
   checkbox: { cursor: 'pointer', margin: 0 },
-  actionCol: { display: 'flex', flexDirection: 'column', gap: 6, paddingTop: 4 },
-  actionBtn: { display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6, padding: '6px 10px', border: `1px solid ${border}`, borderRadius: 5, background: 'transparent', color: fg, fontSize: 11.5, cursor: 'pointer', transition: 'all 0.12s ease' },
+  actionCol: { display: 'flex', flexDirection: 'column', gap: 5, paddingTop: 2 },
+  actionBtn: { display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6, height: 29, padding: '0 10px', border: `1px solid ${border}`, borderRadius: 7, background: 'transparent', color: fg, fontSize: 11.5, fontWeight: 500, cursor: 'pointer', transition: 'background 0.12s ease' },
   actionBtnPrimary: { color: '#ffffff', border: 'none', fontWeight: 500 },
-  toast: { position: 'absolute', top: 12, left: '50%', transform: 'translateX(-50%)', zIndex: 12, display: 'flex', alignItems: 'center', gap: 6, padding: '6px 14px', border: `1px solid ${border}`, borderRadius: 20, background: layer, color: fg, boxShadow: 'var(--dsw-alias-shadow-md, 0 4px 14px rgba(0,0,0,.16))', fontSize: 12, backdropFilter: 'blur(10px)', pointerEvents: 'none' },
-  status: { position: 'absolute', right: 10, bottom: 9, zIndex: 2, display: 'flex', alignItems: 'center', gap: 6, padding: '4px 8px', border: `1px solid ${border}`, borderRadius: 999, color: muted, background: layer, boxShadow: 'var(--dsw-alias-shadow-sm, 0 2px 8px rgba(0,0,0,.12))', fontSize: 11, pointerEvents: 'none' },
-  statusError: { color: 'var(--dsw-alias-danger, #d84f5f)' },
+  toast: { position: 'absolute', top: 12, left: '50%', transform: 'translateX(-50%)', zIndex: 12, display: 'flex', alignItems: 'center', gap: 6, padding: '6px 14px', border: `1px solid ${border}`, borderRadius: 999, background: `color-mix(in srgb, ${layer} 92%, transparent)`, color: fg, boxShadow: '0 8px 22px color-mix(in srgb, #000000 18%, transparent)', fontSize: 12, backdropFilter: 'blur(12px)', WebkitBackdropFilter: 'blur(12px)', pointerEvents: 'none' },
+  status: { position: 'absolute', right: 10, bottom: 9, zIndex: 2, display: 'inline-flex', alignItems: 'center', gap: 6, padding: '3px 9px', border: `1px solid ${border}`, borderRadius: 999, color: muted, background: `color-mix(in srgb, ${layer} 88%, transparent)`, boxShadow: '0 2px 8px color-mix(in srgb, #000000 12%, transparent)', backdropFilter: 'blur(10px)', WebkitBackdropFilter: 'blur(10px)', fontSize: 11, pointerEvents: 'none' },
+  statusError: { color: 'var(--dsw-alias-state-error-primary, #ef4444)' },
   dot: { width: 6, height: 6, borderRadius: 99, background: accent },
-  error: { position: 'absolute', left: 10, bottom: 9, zIndex: 3, padding: '5px 9px', border: `1px solid ${border}`, borderRadius: 7, color: 'var(--dsw-alias-danger, #d84f5f)', background: layer, cursor: 'pointer', font: 'inherit', fontSize: 11 },
+  error: { position: 'absolute', left: 10, bottom: 9, zIndex: 3, padding: '4px 10px', border: `1px solid ${border}`, borderRadius: 8, color: 'var(--dsw-alias-state-error-primary, #ef4444)', background: `color-mix(in srgb, ${layer} 92%, transparent)`, backdropFilter: 'blur(10px)', WebkitBackdropFilter: 'blur(10px)', cursor: 'pointer', font: 'inherit', fontSize: 11 },
   center: { boxSizing: 'border-box', width: '100%', height: '100%', display: 'grid', placeContent: 'center', gap: 6, padding: 24, color: fg, background: layer, textAlign: 'center' },
   muted: { color: muted, fontSize: 12 },
 }

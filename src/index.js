@@ -1,6 +1,6 @@
-import { createReadStream } from 'node:fs'
+import { createReadStream, watch } from 'node:fs'
 import { stat, readFile } from 'node:fs/promises'
-import { extname, join, normalize, relative, sep } from 'node:path'
+import { basename, dirname, extname, join, normalize, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { isSvgMarkup, svgMarkupOf } from './svg.js'
@@ -93,15 +93,20 @@ export async function apply(ctx) {
 async function serveCanvasApi(ctx, req, res) {
   if (req.method === 'OPTIONS') {
     res.statusCode = 204
-    res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS')
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type')
     res.end()
     return
   }
+  const urlObj = new URL(req.url || '/', 'http://dsh.internal')
+  const pathname = urlObj.pathname
+  const method = pathname.slice('/dsh-drawio/api/'.length)
+  if (req.method === 'GET' && method === 'watch') {
+    await serveWatchSse(ctx, res, urlObj)
+    return
+  }
   if (req.method !== 'POST') return respondJson(res, 405, { ok: false, error: { message: 'Method Not Allowed' } })
   try {
-    const pathname = new URL(req.url || '/', 'http://dsh.internal').pathname
-    const method = pathname.slice('/dsh-drawio/api/'.length)
     if (!['stat', 'read', 'write', 'save-image'].includes(method)) return respondJson(res, 404, { ok: false, error: { message: 'Unknown Draw.io operation.' } })
     const payload = await readJsonBody(req)
 
@@ -138,6 +143,87 @@ async function serveCanvasApi(ctx, req, res) {
   } catch (error) {
     return respondJson(res, 400, { ok: false, error: { message: String(error?.message || error).slice(0, 500) } })
   }
+}
+
+async function serveWatchSse(ctx, res, urlObj) {
+  const cwd = urlObj.searchParams.get('cwd') || ''
+  const targetPath = urlObj.searchParams.get('path') || ''
+  try {
+    await resolveCanvasTarget(ctx, cwd, targetPath)
+  } catch (error) {
+    return respondJson(res, 400, { ok: false, error: { message: String(error?.message || error).slice(0, 500) } })
+  }
+
+  const absFile = resolve(cwd, targetPath)
+  const watchDir = dirname(absFile)
+  const targetName = process.platform === 'win32' ? basename(absFile).toLowerCase() : basename(absFile)
+
+  res.writeHead(200, {
+    'content-type': 'text/event-stream; charset=utf-8',
+    'cache-control': 'no-cache, no-transform',
+    connection: 'keep-alive',
+  })
+  res.flushHeaders?.()
+  res.write(': connected\n\n')
+
+  let watcher = null
+  let debounceTimer = null
+  let closed = false
+
+  const cleanup = () => {
+    if (closed) return
+    closed = true
+    clearInterval(heartbeat)
+    if (debounceTimer) clearTimeout(debounceTimer)
+    try {
+      watcher?.close()
+    } catch {}
+  }
+
+  const heartbeat = setInterval(() => {
+    if (closed) return
+    try {
+      res.write(': ping\n\n')
+    } catch {
+      cleanup()
+    }
+  }, 25_000)
+
+  const notifyDegraded = () => {
+    if (closed) return
+    try {
+      res.write('event: degraded\ndata: {"reason":"watch-error"}\n\n')
+    } catch {
+      cleanup()
+    }
+  }
+
+  try {
+    // Watch the parent directory so atomic write (temp + rename) still fires change events
+    watcher = watch(watchDir, (_eventType, filename) => {
+      if (closed) return
+      if (typeof filename === 'string' && filename) {
+        const changed = process.platform === 'win32' ? basename(filename).toLowerCase() : basename(filename)
+        if (changed !== targetName) return
+      }
+      if (debounceTimer) clearTimeout(debounceTimer)
+      debounceTimer = setTimeout(() => {
+        if (closed) return
+        try {
+          res.write(`event: change\ndata: ${JSON.stringify({ ts: Date.now() })}\n\n`)
+        } catch {
+          cleanup()
+        }
+      }, 120)
+    })
+    watcher.on('error', () => {
+      notifyDegraded()
+    })
+  } catch {
+    notifyDegraded()
+  }
+
+  res.on('close', cleanup)
 }
 
 async function resolveCanvasTarget(ctx, cwd, path, allowSvgExport = false) {
