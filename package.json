@@ -1,6 +1,6 @@
 {
   "name": "@civilization/dsh-drawio",
-  "version": "0.4.9",
+  "version": "1.0.0",
   "description": "本地离线集成 Draw.io 流程图/架构图画布；在工作台直接双击预览与编辑，并为模型提供自动绘图与修改工具。",
   "license": "Apache-2.0",
   "type": "module",
@@ -53,11 +53,6 @@
   },
   "homepage": "https://github.com/civilization-os/dsh-drawio#readme",
   "bugs": "https://github.com/civilization-os/dsh-drawio/issues",
-  "publishConfig": {
-    "access": "public",
-    "registry": "https://registry.npmjs.org/",
-    "provenance": true
-  },
   "dependencies": {
     "@deepseek-ai/dsh-util-workspace-path": ">=0.3.0-0 <0.5.0-0",
     "@deepseek-ai/schemastery": "^3.20.1",
